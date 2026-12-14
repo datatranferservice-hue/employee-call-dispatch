@@ -236,8 +236,8 @@ app.patch("/api/admin/employees/:id", auth, requireRole("owner", "admin"), async
     const fields = req.body || {};
     const result = await query(`UPDATE employees SET
       forwarding_phone=COALESCE($3,forwarding_phone),
-      phone_verified=COALESCE($4,phone_verified),
-      phone_approved=COALESCE($5,phone_approved),
+      phone_verified=CASE WHEN $3 IS NOT NULL AND $3 IS DISTINCT FROM forwarding_phone THEN false ELSE COALESCE($4,phone_verified) END,
+      phone_approved=CASE WHEN $3 IS NOT NULL AND $3 IS DISTINCT FROM forwarding_phone THEN false ELSE COALESCE($5,phone_approved) END,
       active=COALESCE($6,active),
       busy=COALESCE($7,busy)
       WHERE id=$1 AND organization_id=$2 RETURNING *`,
@@ -252,7 +252,7 @@ app.post("/api/me/duty", auth, requireRole("employee", "admin", "owner"), async 
     if (!req.user.employee_id) return jsonError(res, 400, "This account has no employee profile");
     const onDuty = Boolean(req.body?.onDuty);
     await transaction(async client => {
-      await client.query("UPDATE employees SET on_duty=$1,busy=false WHERE id=$2 AND organization_id=$3", [onDuty, req.user.employee_id, req.user.organization_id]);
+      await client.query("UPDATE employees SET on_duty=$1 WHERE id=$2 AND organization_id=$3", [onDuty, req.user.employee_id, req.user.organization_id]);
       if (onDuty) {
         await client.query("UPDATE shifts SET clock_out=now() WHERE employee_id=$1 AND clock_out IS NULL", [req.user.employee_id]);
         await client.query("INSERT INTO shifts(organization_id,employee_id) VALUES($1,$2)", [req.user.organization_id, req.user.employee_id]);
@@ -288,10 +288,10 @@ async function routeInbound(organizationId, callerPhone, providerCallId) {
     const settingsResult = await client.query("SELECT * FROM organization_settings WHERE organization_id=$1 FOR UPDATE", [organizationId]);
     const settings = settingsResult.rows[0];
     if (!settings) throw new Error("Organization settings missing");
-    const existing = await client.query(`SELECT c.*,e.forwarding_phone FROM calls c LEFT JOIN employees e ON e.id=c.employee_id WHERE c.organization_id=$1 AND c.provider_call_id=$2 FOR UPDATE OF c`, [organizationId, providerCallId]);
+    const existing = await client.query(`SELECT c.*,e.forwarding_phone FROM calls c LEFT JOIN employees e ON e.id=c.employee_id AND e.organization_id=c.organization_id AND e.active=true AND e.on_duty=true AND e.phone_verified=true AND e.phone_approved=true WHERE c.organization_id=$1 AND c.provider_call_id=$2 FOR UPDATE OF c`, [organizationId, providerCallId]);
     if (existing.rowCount) {
       const call = existing.rows[0];
-      if (call.employee_id && call.forwarding_phone) return { mode: "route", call, employee: { id: call.employee_id, phone: call.forwarding_phone }, ringSeconds: settings.ring_seconds, maxAttempts: settings.max_attempts, replay: true };
+      if (call.status === "routing" && call.employee_id && call.forwarding_phone) return { mode: "route", call, employee: { id: call.employee_id, phone: call.forwarding_phone }, ringSeconds: settings.ring_seconds, maxAttempts: settings.max_attempts, replay: true };
       return { mode: call.status === "after_hours" ? "after_hours" : "overflow", call, message: call.metadata?.message, overflow: settings.overflow_action, replay: true };
     }
     if (!isWithinBusinessHours(new Date(), settings.timezone || "America/Phoenix", settings.business_hours, settings.closed_override)) {
